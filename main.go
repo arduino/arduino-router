@@ -29,6 +29,7 @@ import (
 	"go.bug.st/f"
 	"go.bug.st/serial"
 
+	"github.com/arduino/arduino-router/internal/cpulatency"
 	"github.com/arduino/arduino-router/internal/hciapi"
 	"github.com/arduino/arduino-router/internal/monitorapi"
 	"github.com/arduino/arduino-router/internal/msgpackrouter"
@@ -47,6 +48,7 @@ type Config struct {
 	AfterReadyCommand string
 	SerialPortAddr    string
 	SerialBaudRate    int
+	SerialMaxLatency  int32
 	MonitorPortAddr   string
 }
 
@@ -77,6 +79,8 @@ func main() {
 	cmd.Flags().StringVar(&cfg.AfterReadyCommand, "after-ready", "", "Execute a command after the router is ready)")
 	cmd.Flags().StringVarP(&cfg.SerialPortAddr, "serial-port", "p", "", "Serial port address")
 	cmd.Flags().IntVarP(&cfg.SerialBaudRate, "serial-baudrate", "b", 115200, "Serial port baud rate")
+	cmd.Flags().Int32Var(&cfg.SerialMaxLatency, "serial-max-cpu-latency-us", 100,
+		"Highest CPU wake-up latency allowed while the serial port is open, in microseconds (negative: no limit)")
 	cmd.Flags().StringVarP(&cfg.MonitorPortAddr, "monitor-port", "m", "127.0.0.1:7500", "Listening port for MCU monitor proxy")
 	cmd.AddCommand(&cobra.Command{
 		Use:  "version",
@@ -119,6 +123,26 @@ func (d *MsgpackDebugStream) Write(p []byte) (n int, err error) {
 
 func (d *MsgpackDebugStream) Close() error {
 	return d.Upstream.Close()
+}
+
+// holdCPULatency keeps the CPUs out of idle states slower to wake than maxUs,
+// so that the serial receiver is served before its FIFO overflows. A negative
+// maxUs, or a kernel without the PM QoS device, leaves the CPUs as they are.
+func holdCPULatency(maxUs int32) (release func()) {
+	if maxUs < 0 {
+		return func() {}
+	}
+	done, err := cpulatency.Hold(maxUs)
+	if err != nil {
+		slog.Warn("CPU latency limit not set", "max_us", maxUs, "err", err)
+		return func() {}
+	}
+	slog.Info("CPU latency limit set", "max_us", maxUs)
+	return func() {
+		if err := done(); err != nil {
+			slog.Warn("Failed to release the CPU latency limit", "err", err)
+		}
+	}
 }
 
 func startRouter(ctx context.Context, cfg Config) error {
@@ -261,6 +285,7 @@ func startRouter(ctx context.Context, cfg Config) error {
 					continue
 				}
 				slog.Info("Opened serial connection", "serial", cfg.SerialPortAddr)
+				releaseLatency := holdCPULatency(cfg.SerialMaxLatency)
 				wr := &MsgpackDebugStream{Name: cfg.SerialPortAddr, Upstream: serialPort}
 
 				// wait for the close command from RPC or for a failure of the serial port (routerExit)
@@ -275,6 +300,7 @@ func startRouter(ctx context.Context, cfg Config) error {
 				wr.Close()
 				serialPort.Close()
 				<-routerExit
+				releaseLatency()
 			}
 		}()
 	}
