@@ -80,7 +80,7 @@ func main() {
 	cmd.Flags().StringVarP(&cfg.SerialPortAddr, "serial-port", "p", "", "Serial port address")
 	cmd.Flags().IntVarP(&cfg.SerialBaudRate, "serial-baudrate", "b", 115200, "Serial port baud rate")
 	cmd.Flags().Int32Var(&cfg.SerialMaxLatency, "serial-max-cpu-latency-us", -1,
-		"Highest CPU wake-up latency allowed while the serial port is open, in microseconds (negative: no limit)")
+		"Highest wake-up latency allowed to the CPU serving the serial port's interrupt while a client is connected, in microseconds (negative: no limit)")
 	cmd.Flags().StringVarP(&cfg.MonitorPortAddr, "monitor-port", "m", "127.0.0.1:7500", "Listening port for MCU monitor proxy")
 	cmd.AddCommand(&cobra.Command{
 		Use:  "version",
@@ -125,28 +125,60 @@ func (d *MsgpackDebugStream) Close() error {
 	return d.Upstream.Close()
 }
 
-// holdCPULatency keeps the CPUs out of idle states slower to wake than maxUs,
-// so that the serial receiver is served before its FIFO overflows. A negative
-// maxUs, or a kernel without the PM QoS device, leaves the CPUs as they are.
-func holdCPULatency(maxUs int32) (release func()) {
-	if maxUs < 0 {
+// holdCPULatency keeps the CPU serving the serial port's interrupt out of idle
+// states slower to wake than maxUs, so that the receiver is served before its
+// FIFO overflows. Where the per-CPU limit is not available (not Linux, not
+// root, no such attribute) it limits every CPU instead: losing bytes costs more
+// than the idle power. A negative maxUs, or no serial port, changes nothing.
+func holdCPULatency(serialPort string, maxUs int32) (release func()) {
+	if maxUs < 0 || serialPort == "" {
 		return func() {}
 	}
-	done, err := cpulatency.Hold(maxUs)
-	if err != nil {
-		slog.Warn("CPU latency limit not set", "max_us", maxUs, "err", err)
-		return func() {}
+	done, cpu, err := cpulatency.HoldCPU(filepath.Base(serialPort), maxUs)
+	if err == nil {
+		slog.Info("CPU latency limit set", "max_us", maxUs, "cpu", cpu)
+	} else {
+		slog.Warn("Per-CPU latency limit not available, limiting every CPU", "serial", serialPort, "err", err)
+		if done, err = cpulatency.Hold(maxUs); err != nil {
+			slog.Warn("CPU latency limit not set", "max_us", maxUs, "err", err)
+			return func() {}
+		}
+		slog.Info("CPU latency limit set", "max_us", maxUs, "cpu", "all")
 	}
-	slog.Info("CPU latency limit set", "max_us", maxUs)
 	return func() {
 		if err := done(); err != nil {
 			slog.Warn("Failed to release the CPU latency limit", "err", err)
+		} else {
+			slog.Info("CPU latency limit released")
 		}
 	}
 }
 
+// acceptClient hands conn to the router and keeps gate entered until the
+// router drops the connection.
+func acceptClient(router *msgpackrouter.Router, conn io.ReadWriteCloser, gate *cpulatency.Gate) {
+	gate.Enter()
+	done := router.Accept(conn)
+	go func() {
+		<-done
+		gate.Leave()
+	}()
+}
+
 func startRouter(ctx context.Context, cfg Config) error {
 	slog.SetLogLoggerLevel(cfg.LogLevel)
+
+	// A per-CPU limit left by a router that died is undone whatever the flag
+	// says now; the next client takes it again if the flag asks for it.
+	if restored, err := cpulatency.Recover(); err != nil {
+		slog.Warn("Failed to restore the CPU latency settings of a previous run", "err", err)
+	} else if restored {
+		slog.Info("Restored the CPU latency settings of a previous run")
+	}
+	// The limit is held only while at least one client (an app) is connected.
+	latency := cpulatency.NewGate(func() func() {
+		return holdCPULatency(cfg.SerialPortAddr, cfg.SerialMaxLatency)
+	})
 
 	var listeners []net.Listener
 
@@ -285,7 +317,6 @@ func startRouter(ctx context.Context, cfg Config) error {
 					continue
 				}
 				slog.Info("Opened serial connection", "serial", cfg.SerialPortAddr)
-				releaseLatency := holdCPULatency(cfg.SerialMaxLatency)
 				wr := &MsgpackDebugStream{Name: cfg.SerialPortAddr, Upstream: serialPort}
 
 				// wait for the close command from RPC or for a failure of the serial port (routerExit)
@@ -300,7 +331,6 @@ func startRouter(ctx context.Context, cfg Config) error {
 				wr.Close()
 				serialPort.Close()
 				<-routerExit
-				releaseLatency()
 			}
 		}()
 	}
@@ -316,7 +346,7 @@ func startRouter(ctx context.Context, cfg Config) error {
 				}
 
 				slog.Info("Accepted connection", "addr", conn.RemoteAddr())
-				router.Accept(conn)
+				acceptClient(router, conn, latency)
 			}
 		}()
 	}
@@ -345,6 +375,7 @@ func startRouter(ctx context.Context, cfg Config) error {
 	<-signalChan
 
 	// Perform graceful shutdown
+	latency.Close()
 	for _, l := range listeners {
 		slog.Info("Closing listener", "addr", l.Addr())
 		if err := l.Close(); err != nil {

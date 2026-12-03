@@ -15,21 +15,21 @@ import (
 )
 
 func TestHoldWritesTheLimitAsOneRawValue(t *testing.T) {
-	DevicePath = filepath.Join(t.TempDir(), "cpu_dma_latency")
-	require.NoError(t, os.WriteFile(DevicePath, nil, 0o600))
+	fakeSystem(t)
+	writeFake(t, "dev/cpu_dma_latency", "")
 
 	release, err := Hold(100)
 	require.NoError(t, err)
 	require.NoError(t, release())
 
-	data, err := os.ReadFile(DevicePath)
+	data, err := os.ReadFile(filepath.Join(Root, "dev/cpu_dma_latency"))
 	require.NoError(t, err)
 	require.Len(t, data, 4)
 	require.Equal(t, uint32(100), binary.NativeEndian.Uint32(data))
 }
 
 func TestHoldFailsWithoutTheDevice(t *testing.T) {
-	DevicePath = filepath.Join(t.TempDir(), "missing")
+	fakeSystem(t)
 	_, err := Hold(100)
 	require.Error(t, err)
 }
