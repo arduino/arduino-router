@@ -18,6 +18,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -29,7 +30,6 @@ import (
 	"go.bug.st/f"
 	"go.bug.st/serial"
 
-	"github.com/arduino/arduino-router/internal/cpulatency"
 	"github.com/arduino/arduino-router/internal/hciapi"
 	"github.com/arduino/arduino-router/internal/monitorapi"
 	"github.com/arduino/arduino-router/internal/msgpackrouter"
@@ -125,60 +125,95 @@ func (d *MsgpackDebugStream) Close() error {
 	return d.Upstream.Close()
 }
 
-// holdCPULatency keeps the CPU serving the serial port's interrupt out of idle
-// states slower to wake than maxUs, so that the receiver is served before its
-// FIFO overflows. Where the per-CPU limit is not available (not Linux, not
-// root, no such attribute) it limits every CPU instead: losing bytes costs more
-// than the idle power. A negative maxUs, or no serial port, changes nothing.
-func holdCPULatency(serialPort string, maxUs int32) (release func()) {
-	if maxUs < 0 || serialPort == "" {
-		return func() {}
-	}
-	done, cpu, err := cpulatency.HoldCPU(filepath.Base(serialPort), maxUs)
-	if err == nil {
-		slog.Info("CPU latency limit set", "max_us", maxUs, "cpu", cpu)
-	} else {
-		slog.Warn("Per-CPU latency limit not available, limiting every CPU", "serial", serialPort, "err", err)
-		if done, err = cpulatency.Hold(maxUs); err != nil {
-			slog.Warn("CPU latency limit not set", "max_us", maxUs, "err", err)
-			return func() {}
+// cpuLatencyLimit returns limit, which keeps the CPU serving the interrupt of
+// serialPort out of idle states slower to wake than maxUs, so that the receiver
+// is served before its FIFO overflows (on), or lifts the limit (off). It writes
+// the CPU's PM QoS resume latency under root. A negative maxUs changes nothing.
+func cpuLatencyLimit(root, serialPort string, maxUs int32) (limit func(on bool)) {
+	var file string
+	return func(on bool) {
+		if maxUs < 0 || serialPort == "" {
+			return
 		}
-		slog.Info("CPU latency limit set", "max_us", maxUs, "cpu", "all")
-	}
-	return func() {
-		if err := done(); err != nil {
-			slog.Warn("Failed to release the CPU latency limit", "err", err)
-		} else {
-			slog.Info("CPU latency limit released")
+		value := "0" // no constraint, the kernel default
+		if on {
+			var cpu int
+			irq, err := readInt(filepath.Join(root, "sys/class/tty", filepath.Base(serialPort), "irq"))
+			if err == nil {
+				// A list such as "0-3" fails: it does not tell which CPU takes the interrupt.
+				cpu, err = readInt(filepath.Join(root, fmt.Sprintf("proc/irq/%d/effective_affinity_list", irq)))
+			}
+			if err != nil {
+				slog.Warn("CPU latency limit not set", "serial", serialPort, "err", err)
+				return
+			}
+			file = filepath.Join(root, fmt.Sprintf("sys/devices/system/cpu/cpu%d/power/pm_qos_resume_latency_us", cpu))
+			value = strconv.Itoa(int(maxUs))
+			if maxUs == 0 {
+				value = "n/a" // no latency at all
+			}
 		}
+		if file == "" {
+			return
+		}
+		if err := os.WriteFile(file, []byte(value), 0); err != nil {
+			slog.Warn("CPU latency limit not changed", "file", file, "err", err)
+			return
+		}
+		slog.Info("CPU latency limit", "file", file, "value", value)
 	}
 }
 
-// acceptClient hands conn to the router and keeps gate entered until the
-// router drops the connection.
-func acceptClient(router *msgpackrouter.Router, conn io.ReadWriteCloser, gate *cpulatency.Gate) {
-	gate.Enter()
+// readInt reads a kernel attribute holding one integer.
+func readInt(path string) (int, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return -1, err
+	}
+	return strconv.Atoi(strings.TrimSpace(string(data)))
+}
+
+// clientGate keeps limit on while at least one of the connections it accepts
+// is open.
+type clientGate struct {
+	mu      sync.Mutex
+	clients int
+	limit   func(on bool)
+}
+
+// accept hands conn to router, turning the limit on for the first open
+// connection and off when the last one is dropped.
+func (g *clientGate) accept(router *msgpackrouter.Router, conn io.ReadWriteCloser) {
+	g.add(1)
 	done := router.Accept(conn)
 	go func() {
 		<-done
-		gate.Leave()
+		g.add(-1)
 	}()
+}
+
+func (g *clientGate) add(delta int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.clients += delta
+	if g.clients == 0 || g.clients == delta {
+		g.limit(g.clients > 0)
+	}
+}
+
+// stop turns the limit off for good.
+func (g *clientGate) stop() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.limit(false)
+	g.limit = func(bool) {}
 }
 
 func startRouter(ctx context.Context, cfg Config) error {
 	slog.SetLogLoggerLevel(cfg.LogLevel)
 
-	// A per-CPU limit left by a router that died is undone whatever the flag
-	// says now; the next client takes it again if the flag asks for it.
-	if restored, err := cpulatency.Recover(); err != nil {
-		slog.Warn("Failed to restore the CPU latency settings of a previous run", "err", err)
-	} else if restored {
-		slog.Info("Restored the CPU latency settings of a previous run")
-	}
-	// The limit is held only while at least one client (an app) is connected.
-	latency := cpulatency.NewGate(func() func() {
-		return holdCPULatency(cfg.SerialPortAddr, cfg.SerialMaxLatency)
-	})
+	// The CPU latency limit is held only while at least one client (an app) is connected.
+	latency := &clientGate{limit: cpuLatencyLimit("/", cfg.SerialPortAddr, cfg.SerialMaxLatency)}
 
 	var listeners []net.Listener
 
@@ -346,7 +381,7 @@ func startRouter(ctx context.Context, cfg Config) error {
 				}
 
 				slog.Info("Accepted connection", "addr", conn.RemoteAddr())
-				acceptClient(router, conn, latency)
+				latency.accept(router, conn)
 			}
 		}()
 	}
@@ -375,7 +410,7 @@ func startRouter(ctx context.Context, cfg Config) error {
 	<-signalChan
 
 	// Perform graceful shutdown
-	latency.Close()
+	latency.stop()
 	for _, l := range listeners {
 		slog.Info("Closing listener", "addr", l.Addr())
 		if err := l.Close(); err != nil {
