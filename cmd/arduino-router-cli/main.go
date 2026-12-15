@@ -207,7 +207,7 @@ func send(ctx context.Context, server string, method string, args []any, notific
 
 	conn := msgpackrpc.NewConnection(c, c, nil, nil, nil)
 	defer conn.Close()
-	go conn.Run()
+	go func() { _ = conn.Run() }()
 
 	// Send notification...
 	if notification {

@@ -21,7 +21,7 @@ func main() {
 
 	conn := msgpackrpc.NewConnection(c, c, nil, nil, nil)
 	defer conn.Close()
-	go conn.Run()
+	go func() { _ = conn.Run() }()
 
 	// Client
 	reqResult, reqError, err := conn.SendRequest(context.Background(), "ping", "HELLO", 1, true, 5.0)

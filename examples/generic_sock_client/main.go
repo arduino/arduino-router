@@ -31,7 +31,7 @@ func main() {
 
 	conn := msgpackrpc.NewConnection(c, c, nil, nil, nil)
 	defer conn.Close()
-	go conn.Run()
+	go func() { _ = conn.Run() }()
 
 	// Client
 	method := os.Args[1]
@@ -50,13 +50,12 @@ func main() {
 		}
 	}
 	reqResult, reqError, err := conn.SendRequest(context.Background(), method, args...)
-	if err != nil {
+	switch {
+	case err != nil:
 		fmt.Println("Error sending request:", err)
-		return
-	}
-	if reqError != nil {
+	case reqError != nil:
 		fmt.Println("Error in response:", reqError)
-	} else {
+	default:
 		fmt.Println("Response:", reqResult)
 	}
 }
