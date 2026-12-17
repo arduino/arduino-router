@@ -42,7 +42,16 @@ type Connection struct {
 	activeOutRequests      map[MessageID]*outRequest
 	activeOutRequestsMutex sync.Mutex
 	lastOutRequestsIndex   atomic.Uint32
+	closedErr              error // set (under activeOutRequestsMutex) when Run terminates
 }
+
+// ErrConnectionClosed is reported for outgoing requests that cannot get a
+// response because the connection has been closed: either the request was
+// still waiting for its response when the connection terminated, or it was
+// sent after the connection terminated. The returned errors wrap both
+// ErrConnectionClosed and the error that terminated the connection (for
+// example io.EOF when the peer closed it).
+var ErrConnectionClosed = errors.New("connection closed")
 
 type outRequest struct {
 	res    ResponseHandler
@@ -55,7 +64,11 @@ type RequestHandler func(logger FunctionLogger, method string, params []any, res
 // ResponseHandler is a callback function used to process the result of a request.
 // It must be thread-safe (request handlers may decide to handle the request
 // asynchronously, calling the response handler from another goroutine when the result is ready).
-type ResponseHandler func(result any, err any)
+// When the peer answers, result and reqError are the result and the error of the
+// response, and err is nil. If no response can be received, err is not nil and
+// result and reqError are nil: for example if the connection terminates before the
+// response arrives, err wraps ErrConnectionClosed.
+type ResponseHandler func(result any, reqError any, err error)
 
 // ResponseSender is a callback function used to send the result of a request back
 // to the caller. It must be thread-safe (request handlers may decide to handle the request
@@ -289,21 +302,28 @@ func (c *Connection) decodeRpcPacket(in *msgpack.Decoder) (rpcPacket, error) {
 	return packet, nil
 }
 
-func (c *Connection) Run() {
+// Run processes the incoming messages until the connection is terminated, and
+// returns the error that terminated it (wrapping io.EOF if the peer closed the
+// connection). The same error is also passed to the ErrorHandler.
+// When Run returns, all the outgoing requests still waiting for a response are
+// completed with an error wrapping ErrConnectionClosed, and any further request
+// fails with the same error.
+func (c *Connection) Run() error {
 	in := msgpack.NewDecoder(c.in)
 	for {
 		start := time.Now()
 		packet, err := c.decodeRpcPacket(in)
 		if err != nil {
-			c.errorHandler(fmt.Errorf("decoding packet: %w", err))
+			decodeErr := fmt.Errorf("decoding packet: %w", err)
+			c.errorHandler(decodeErr)
 			var invalidRpcMessage *invalidRPCMessageError
 			if errors.As(err, &invalidRpcMessage) {
 				// Skip the invalid packet and continue processing the next one
 				continue
-			} else {
-				// Stop processing on other errors
-				return
 			}
+			// Stop processing on other errors
+			c.failPendingRequests(err)
+			return decodeErr
 		}
 		elapsed := time.Since(start)
 		c.logger.LogIncomingDataDelay(elapsed)
@@ -352,7 +372,25 @@ func (c *Connection) handleIncomingResponse(id MessageID, reqError any, reqResul
 
 	c.logger.LogIncomingResponse(id, req.method, reqResult, reqError)
 
-	req.res(reqResult, reqError)
+	req.res(reqResult, reqError, nil)
+}
+
+// failPendingRequests marks the connection as terminated by cause, and
+// completes every outgoing request still waiting for a response with an error.
+func (c *Connection) failPendingRequests(cause error) {
+	err := fmt.Errorf("%w: %w", ErrConnectionClosed, cause)
+
+	c.activeOutRequestsMutex.Lock()
+	c.closedErr = err
+	pending := c.activeOutRequests
+	c.activeOutRequests = map[MessageID]*outRequest{}
+	c.activeOutRequestsMutex.Unlock()
+
+	// Call the handlers outside the lock: they may send other requests.
+	for id, req := range pending {
+		c.logger.LogIncomingResponse(id, req.method, nil, err)
+		req.res(nil, nil, err)
+	}
 }
 
 func (c *Connection) Close() {
@@ -367,6 +405,11 @@ func (c *Connection) sendRequest(method string, params []any, res ResponseHandle
 	id := MessageID(c.lastOutRequestsIndex.Add(1))
 
 	c.activeOutRequestsMutex.Lock()
+	if err := c.closedErr; err != nil {
+		// The connection is terminated: a response will never arrive.
+		c.activeOutRequestsMutex.Unlock()
+		return 0, fmt.Errorf("sending request: %w", err)
+	}
 	c.activeOutRequests[id] = &outRequest{
 		method: method,
 		res:    res,
@@ -392,10 +435,12 @@ func (c *Connection) SendRequestWithAsyncResult(res ResponseHandler, method stri
 
 func (c *Connection) SendRequest(ctx context.Context, method string, params ...any) (any, any, error) {
 	var reqResult, reqError any
+	var connErr error
 	done := make(chan struct{})
-	id, err := c.sendRequest(method, params, func(result any, err any) {
+	id, err := c.sendRequest(method, params, func(result any, resError any, err error) {
 		reqResult = result
-		reqError = err
+		reqError = resError
+		connErr = err
 		close(done)
 	})
 	if err != nil {
@@ -410,6 +455,9 @@ func (c *Connection) SendRequest(ctx context.Context, method string, params ...a
 		return nil, nil, ctx.Err()
 	}
 
+	if connErr != nil {
+		return nil, nil, connErr
+	}
 	return reqResult, reqError, nil
 }
 

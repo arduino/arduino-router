@@ -184,7 +184,16 @@ func (r *Router) connectionLoop(conn io.ReadWriteCloser) {
 
 			// Forward the call to the registered client
 			err := client.SendRequestWithAsyncResult(
-				fwdRes, // Send the response back to the original caller
+				func(result any, reqError any, err error) {
+					// Send the response back to the original caller
+					if err != nil {
+						// No response from the client handling the method (e.g. it has gone away before answering)
+						slog.Error("Failed to receive response", "method", method, "err", err)
+						fwdRes(nil, routerError(ErrCodeGenericError, fmt.Sprintf("failed to receive response: %s", err)))
+						return
+					}
+					fwdRes(result, reqError)
+				},
 				method, raw...)
 			if errors.Is(err, &msgpackrpc.ErrBufferLimitExceeded{}) {
 				slog.Error("Request exceeded buffer limit", "method", method)
@@ -250,7 +259,7 @@ func (r *Router) connectionLoop(conn io.ReadWriteCloser) {
 	)
 
 	msgpackconn.SetKeepParamsAndResponsesAsRaw(true)
-	msgpackconn.Run()
+	_ = msgpackconn.Run() // the error has already been reported to the error handler
 
 	// Unregister the methods when the connection is terminated
 	r.removeMethodsFromConnection(msgpackconn)

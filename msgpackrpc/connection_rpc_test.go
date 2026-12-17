@@ -6,6 +6,7 @@
 package msgpackrpc
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -64,7 +65,7 @@ func TestRPCConnection(t *testing.T) {
 		},
 	)
 	t.Cleanup(conn.Close)
-	go conn.Run()
+	go func() { _ = conn.Run() }()
 
 	enc := msgpack.NewEncoder(testdataIn)
 	enc.UseCompactInts(true)
@@ -160,7 +161,7 @@ func TestRPCMessageMaxSize(t *testing.T) {
 	conn.SetMaxOutgoingMessageSize(16)
 
 	// Start the connection loop
-	go conn.Run()
+	go func() { _ = conn.Run() }()
 	t.Cleanup(conn.Close)
 
 	// Call a method that returns a response exceeding the limit
@@ -197,7 +198,7 @@ func TestFixIntHandling(t *testing.T) {
 	testdataOut, out := nio.Pipe(buffer.New(1024))
 
 	conn := NewConnection(in, out, nil, nil, nil)
-	go conn.Run()
+	go func() { _ = conn.Run() }()
 	t.Cleanup(conn.Close)
 
 	{
@@ -253,7 +254,7 @@ func TestRPCConnectionRecover(t *testing.T) {
 	)
 
 	// Start the connection loop
-	go conn.Run()
+	go func() { _ = conn.Run() }()
 	t.Cleanup(conn.Close)
 
 	// Send a valid request and check the response
@@ -283,4 +284,79 @@ func TestRPCConnectionRecover(t *testing.T) {
 	var resp3 any
 	require.NoError(t, d.Decode(&resp3))
 	require.Equal(t, []any{int64(1), int64(3), nil, "123"}, resp3)
+}
+
+func TestPendingRequestsFailWhenConnectionCloses(t *testing.T) {
+	in, testdataIn := nio.Pipe(buffer.New(1024))
+	testdataOut, out := nio.Pipe(buffer.New(1024))
+	d := msgpack.NewDecoder(testdataOut)
+
+	conn := NewConnection(in, out, nil, nil, nil)
+	t.Cleanup(conn.Close)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- conn.Run()
+	}()
+
+	// A synchronous request waiting for a response
+	type syncResult struct {
+		result, reqErr any
+		err            error
+	}
+	syncDone := make(chan syncResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		result, reqErr, err := conn.SendRequest(ctx, "sync")
+		syncDone <- syncResult{result, reqErr, err}
+	}()
+
+	// An asynchronous request waiting for a response
+	asyncDone := make(chan error, 1)
+	require.NoError(t, conn.SendRequestWithAsyncResult(func(result any, reqError any, err error) {
+		require.Nil(t, result)
+		require.Nil(t, reqError)
+		asyncDone <- err
+	}, "async"))
+
+	// Make sure both requests have been sent, then close the connection from the peer side
+	for range 2 {
+		_, err := d.DecodeSlice()
+		require.NoError(t, err)
+	}
+	require.NoError(t, testdataIn.Close())
+
+	select {
+	case res := <-syncDone:
+		require.Nil(t, res.result)
+		require.Nil(t, res.reqErr)
+		require.ErrorIs(t, res.err, ErrConnectionClosed)
+		require.ErrorIs(t, res.err, io.EOF)
+	case <-time.After(time.Second):
+		require.FailNow(t, "synchronous request not completed after connection close")
+	}
+
+	select {
+	case err := <-asyncDone:
+		require.ErrorIs(t, err, ErrConnectionClosed)
+		require.ErrorIs(t, err, io.EOF)
+	case <-time.After(time.Second):
+		require.FailNow(t, "asynchronous request not completed after connection close")
+	}
+
+	// Run returns the error that terminated the connection
+	select {
+	case err := <-runDone:
+		require.ErrorIs(t, err, io.EOF)
+	case <-time.After(time.Second):
+		require.FailNow(t, "Run not terminated after connection close")
+	}
+
+	// Requests sent after the connection is terminated fail immediately
+	_, _, err := conn.SendRequest(context.Background(), "late")
+	require.ErrorIs(t, err, ErrConnectionClosed)
+	err = conn.SendRequestWithAsyncResult(func(any, any, error) {
+		require.Fail(t, "response handler must not be called")
+	}, "late")
+	require.ErrorIs(t, err, ErrConnectionClosed)
 }

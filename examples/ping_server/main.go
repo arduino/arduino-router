@@ -37,7 +37,7 @@ func main() {
 		nil,
 	)
 	defer conn.Close()
-	go conn.Run()
+	go func() { _ = conn.Run() }()
 
 	// Register the ping method
 	ctx := context.Background()

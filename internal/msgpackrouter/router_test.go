@@ -74,14 +74,14 @@ func TestBasicRouterFunctionality(t *testing.T) {
 		cl1NotificationsMux.Unlock()
 	}, func(err error) {
 	})
-	go cl1.Run()
+	go func() { _ = cl1.Run() }()
 
 	cl2 := msgpackrpc.NewConnection(ch2a, ch2a, func(logger msgpackrpc.FunctionLogger, method string, params []any, res msgpackrpc.ResponseSender) {
 		_ = res(nil, nil)
 	}, func(logger msgpackrpc.FunctionLogger, method string, params []any) {
 	}, func(err error) {
 	})
-	go cl2.Run()
+	go func() { _ = cl2.Run() }()
 
 	router := msgpackrouter.New()
 	router.Accept(ch1b)
@@ -169,9 +169,9 @@ func TestUnregisterMethod(t *testing.T) {
 	ignoreNotification := func(logger msgpackrpc.FunctionLogger, method string, params []any) {}
 	ignoreError := func(err error) {}
 	cl1 := msgpackrpc.NewConnection(ch1a, ch1a, echo, ignoreNotification, ignoreError)
-	go cl1.Run()
+	go func() { _ = cl1.Run() }()
 	cl2 := msgpackrpc.NewConnection(ch2a, ch2a, echo, ignoreNotification, ignoreError)
-	go cl2.Run()
+	go func() { _ = cl2.Run() }()
 
 	router := msgpackrouter.New()
 	router.Accept(ch1b)
@@ -242,12 +242,12 @@ func TestMessageForwarderCongestionControl(t *testing.T) {
 		time.Sleep(msgLatency)
 		_ = res(true, nil)
 	}, nil, nil)
-	go cl1.Run()
+	go func() { _ = cl1.Run() }()
 
 	// Make a second client to send requests, without any delay
 	ch2a, ch2b := newFullPipe()
 	cl2 := msgpackrpc.NewConnection(ch2a, ch2a, nil, nil, nil)
-	go cl2.Run()
+	go func() { _ = cl2.Run() }()
 
 	// Setup router
 	router := msgpackrouter.New() // max 5 pending messages per connection
@@ -292,11 +292,11 @@ func TestRouterMaxMsgSize(t *testing.T) {
 		arg := params[0].(string)
 		require.LessOrEqual(t, len(arg), 128)
 	}, nil)
-	go cl1.Run()
+	go func() { _ = cl1.Run() }()
 
 	ch2a, ch2b := newFullPipe()
 	cl2 := msgpackrpc.NewConnection(ch2a, ch2a, nil, nil, nil)
-	go cl2.Run()
+	go func() { _ = cl2.Run() }()
 
 	router := msgpackrouter.New()
 	router.Accept(ch1b)
@@ -427,4 +427,41 @@ func TestRouterKeepsParamaterUnchanged(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, complicatedObject, params) // Check that the parameters are exactly the same bytes as we sent
 	}
+}
+
+func TestForwardedRequestFailsWhenCalleeDisconnects(t *testing.T) {
+	ch1a, ch1b := newFullPipe()
+	ch2a, ch2b := newFullPipe()
+
+	ignoreNotification := func(logger msgpackrpc.FunctionLogger, method string, params []any) {}
+	ignoreError := func(err error) {}
+
+	// The first client registers a method, but disconnects instead of answering it
+	var cl1 *msgpackrpc.Connection
+	cl1 = msgpackrpc.NewConnection(ch1a, ch1a, func(logger msgpackrpc.FunctionLogger, method string, params []any, res msgpackrpc.ResponseSender) {
+		cl1.Close()
+	}, ignoreNotification, ignoreError)
+	go func() { _ = cl1.Run() }()
+	cl2 := msgpackrpc.NewConnection(ch2a, ch2a, nil, ignoreNotification, ignoreError)
+	go func() { _ = cl2.Run() }()
+
+	router := msgpackrouter.New()
+	router.Accept(ch1b)
+	router.Accept(ch2b)
+
+	result, reqErr, err := cl1.SendRequest(context.Background(), "$/register", "hangup")
+	require.Equal(t, true, result)
+	require.Nil(t, reqErr)
+	require.NoError(t, err)
+
+	// The caller gets an error instead of waiting forever
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	result, reqErr, err = cl2.SendRequest(ctx, "hangup")
+	require.NoError(t, err)
+	require.Nil(t, result)
+	require.IsType(t, []any{}, reqErr)
+	require.Len(t, reqErr, 2)
+	require.Equal(t, int8(msgpackrouter.ErrCodeGenericError), reqErr.([]any)[0])
+	require.Contains(t, reqErr.([]any)[1], "failed to receive response: connection closed")
 }
