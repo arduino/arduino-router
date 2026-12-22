@@ -6,7 +6,6 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -39,11 +38,18 @@ import (
 // Version will be set a build time with -ldflags
 var Version string = "0.0.0-dev"
 
+// defaultUnixAddrs are the sockets clients reach the router at. The first is in a folder of its own, so
+// a container can mount the folder: the socket files are replaced on every start, the folder never is.
+var defaultUnixAddrs = []string{
+	"/var/run/arduino-router/arduino-router.sock",
+	"/var/run/arduino-router.sock",
+}
+
 // Server configuration
 type Config struct {
 	LogLevel          slog.Level
 	ListenTCPAddr     string
-	ListenUnixAddr    string
+	ListenUnixAddrs   []string
 	AfterReadyCommand string
 	SerialPortAddr    string
 	SerialBaudRate    int
@@ -62,8 +68,8 @@ func main() {
 			} else {
 				cfg.LogLevel = slog.LevelInfo
 			}
-			if !cmd.Flags().Changed("unix-port") {
-				cfg.ListenUnixAddr = cmp.Or(os.Getenv("ARDUINO_ROUTER_SOCKET"), cfg.ListenUnixAddr)
+			if socket := os.Getenv("ARDUINO_ROUTER_SOCKET"); socket != "" && !cmd.Flags().Changed("unix-port") {
+				cfg.ListenUnixAddrs = []string{socket}
 			}
 			if err := startRouter(cmd.Context(), cfg); err != nil {
 				slog.Error("Failed to start router", "err", err)
@@ -73,7 +79,7 @@ func main() {
 	}
 	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "Enable verbose logging")
 	cmd.Flags().StringVarP(&cfg.ListenTCPAddr, "listen-port", "l", "", "Listening port for RPC services")
-	cmd.Flags().StringVarP(&cfg.ListenUnixAddr, "unix-port", "u", "/var/run/arduino-router.sock", "Listening port for RPC services")
+	cmd.Flags().StringArrayVarP(&cfg.ListenUnixAddrs, "unix-port", "u", defaultUnixAddrs, "Listening port for RPC services, repeat it to listen on more sockets")
 	cmd.Flags().StringVar(&cfg.AfterReadyCommand, "after-ready", "", "Execute a command after the router is ready)")
 	cmd.Flags().StringVarP(&cfg.SerialPortAddr, "serial-port", "p", "", "Serial port address")
 	cmd.Flags().IntVarP(&cfg.SerialBaudRate, "serial-baudrate", "b", 115200, "Serial port baud rate")
@@ -136,27 +142,17 @@ func startRouter(ctx context.Context, cfg Config) error {
 		}
 	}
 
-	// Open listening UNIX socket
-	if cfg.ListenUnixAddr != "" {
-		_ = os.Remove(cfg.ListenUnixAddr) // Remove the socket file if it exists
-		if l, err := net.Listen("unix", cfg.ListenUnixAddr); err != nil {
-			return fmt.Errorf("failed to listen on UNIX socket %s: %w", cfg.ListenUnixAddr, err)
-		} else {
-			slog.Info("Listening on Unix socket", "listen_addr", cfg.ListenUnixAddr)
-			listeners = append(listeners, l)
+	// Open listening UNIX sockets
+	for _, addr := range cfg.ListenUnixAddrs {
+		if addr == "" {
+			continue
 		}
-
-		// Allow members of the `arduino-router` group to access a socket file owned by `root`
-		if err := os.Chmod(cfg.ListenUnixAddr, 0660); err != nil {
+		l, err := listenUnix(addr)
+		if err != nil {
 			return err
 		}
-		if grp, err := user.LookupGroup("arduino-router"); err != nil {
-			slog.Warn("Group arduino-router not found, unix socket group ownership not changed", "err", err)
-		} else if gid, err := strconv.Atoi(grp.Gid); err != nil {
-			return fmt.Errorf("invalid gid for group arduino-router: %w", err)
-		} else if err := os.Chown(cfg.ListenUnixAddr, -1, gid); err != nil {
-			return fmt.Errorf("failed to change group of unix socket %s: %w", cfg.ListenUnixAddr, err)
-		}
+		slog.Info("Listening on Unix socket", "listen_addr", addr)
+		listeners = append(listeners, l)
 	}
 
 	// Run router
@@ -372,4 +368,33 @@ func waitForPort(ctx context.Context, waitPort string) error {
 			}
 		}
 	}
+}
+
+// listenUnix opens a listening socket at path, creating its folder when missing. The folder is
+// never removed: clients that mount it keep reaching the router across restarts.
+func listenUnix(path string) (net.Listener, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return nil, fmt.Errorf("failed to create the folder of UNIX socket %s: %w", path, err)
+	}
+	_ = os.Remove(path) // Remove the socket file if it exists
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to listen on UNIX socket %s: %w", path, err)
+	}
+
+	// Allow members of the `arduino-router` group to access a socket file owned by `root`
+	if err := os.Chmod(path, 0660); err != nil {
+		_ = l.Close()
+		return nil, err
+	}
+	if grp, err := user.LookupGroup("arduino-router"); err != nil {
+		slog.Warn("Group arduino-router not found, unix socket group ownership not changed", "err", err)
+	} else if gid, err := strconv.Atoi(grp.Gid); err != nil {
+		_ = l.Close()
+		return nil, fmt.Errorf("invalid gid for group arduino-router: %w", err)
+	} else if err := os.Chown(path, -1, gid); err != nil {
+		_ = l.Close()
+		return nil, fmt.Errorf("failed to change group of unix socket %s: %w", path, err)
+	}
+	return l, nil
 }
